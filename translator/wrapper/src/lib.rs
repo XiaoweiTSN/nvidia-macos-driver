@@ -1439,3 +1439,23 @@ mod ffi_guard_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod workgroup_byte_record_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    #[test]
+    fn workgroup_byte_record_translates_with_word_backing_and_validates() {
+        let source = include_str!("../tests/fixtures/workgroup_byte_record.ll");
+        let spv = translate_one(source, Stage::Kernel)
+            .expect("translate byte-addressed workgroup aggregate record");
+        let words = spv
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, None)
+            .unwrap_or_else(|error| panic!("workgroup byte record must validate: {error}"));
+    }
+}
