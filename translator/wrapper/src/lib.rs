@@ -119,9 +119,16 @@ pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: 
     if nl as usize > out.layouts.len() { return 0; }
     for i in 0..nl as usize {
         let Some(&[buffer_index, stride, step, rate]) = take(4) else { return 0 };
-        let step = match step { 0 => StageInStep::Constant, 5 => StageInStep::GridX, 6 => StageInStep::GridY, _ => return 0 };
+        let step = match step { 0 => StageInStep::Constant, 5 => StageInStep::GridX, 6 => StageInStep::GridY, 7 => StageInStep::GridXIndexed, 8 => StageInStep::GridYIndexed, _ => return 0 };
         out.layouts[i] = Some(StageInLayout { buffer_index, stride, step, rate: rate.max(1) });
     }
+    if let Some(tail) = w.get(at..) {
+        if !tail.is_empty() {
+            if let &[buffer, ty] = tail { if buffer >= 31 || ty > 1 { return 0; } out.index_buffer = Some((buffer, ty)); }
+            else { return 0; }
+        }
+    }
+    if out.layouts.iter().flatten().any(|l| matches!(l.step, StageInStep::GridXIndexed | StageInStep::GridYIndexed)) && out.index_buffer.is_none() { return 0; }
     STAGE_IN.with(|c| c.set(out));
     1
 }) }
@@ -1436,6 +1443,42 @@ mod ffi_guard_tests {
             let rc = nvmtl_translate(ll.as_ptr(), stage.as_ptr(), &mut out, &mut len, err.as_mut_ptr(), err.len());
             assert!(rc == 0 || rc == -1, "translate returned {rc}");
             if rc == 0 { nvmtl_translate_free(out, len); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod indexed_stage_in_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_stage_input_retains_index_width_and_step_axis() {
+        for step in [7, 8] {
+            for index_type in [0, 1] {
+                let words = [1, 0, 1, 4, 29, 1, 1, 16, step, 1, 2, index_type];
+                assert_eq!(nvmtl_translate_set_kernel_stage_in(words.as_ptr(), words.len() as u32), 1);
+                let options = apply_tg(Default::default());
+                assert_eq!(options.kernel_stage_in.index_buffer, Some((2, index_type)));
+                let (_, layout) = options.kernel_stage_in.attribute(0).unwrap();
+                let expected = if step == 7 {
+                    metal2vulkan::passes::StageInStep::GridXIndexed
+                } else {
+                    metal2vulkan::passes::StageInStep::GridYIndexed
+                };
+                assert_eq!(layout.step, expected);
+                nvmtl_translate_set_kernel_stage_in(std::ptr::null(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_stage_input_index_descriptors_are_refused() {
+        for tail in [&[2u32][..], &[31, 0], &[2, 2], &[2, 1, 0]] {
+            nvmtl_translate_set_kernel_stage_in(std::ptr::null(), 0);
+            let mut words = vec![1, 0, 1, 4, 29, 1, 1, 16, 7, 1];
+            words.extend_from_slice(tail);
+            assert_eq!(nvmtl_translate_set_kernel_stage_in(words.as_ptr(), words.len() as u32), 0);
+            assert!(apply_tg(Default::default()).kernel_stage_in.is_empty());
         }
     }
 }

@@ -2209,6 +2209,8 @@ static NVMTLFunction *nvmtl_empty_fragment(void) {
     });
     return fn;
 }
+id<MTLFunction> nvmtl_gl_function(id f, NSError **err);
+void nvmtl_gl_tag_compute_reflection(id r, id fn);
 MTLRenderPipelineDescriptor *nvmtl_gl_rewrite_descriptor(MTLRenderPipelineDescriptor *d, NSError **err);
 NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32_t a8, NSString **err);
 NSData *nvmtl_translate_samplers_amp(NVMTLFunction *fn, NSDictionary *states, uint32_t a8, uint32_t amp, NSString **err);
@@ -2536,6 +2538,9 @@ static NSString *nvmtl_tile_refusal(MTLTileRenderPipelineDescriptor *d) {
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn options:(MTLPipelineOption)o
                                                         reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
+    id<MTLFunction> bridged = nvmtl_gl_function(fn, err);
+    if (fn && !bridged) { if (r) *r = nil; return nil; }
+    fn = bridged;
     id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:fn error:err];
     if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(fn) : nil;
     return ps;
@@ -2581,6 +2586,9 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
     nvmtl_log_compute_descriptor(d);
+    id<MTLFunction> bridged = nvmtl_gl_function(d.computeFunction, err);
+    if (d.computeFunction && !bridged) { if (r) *r = nil; return nil; }
+    if (bridged != d.computeFunction) { d = [d copy]; d.computeFunction = bridged; }
     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
         NSString *why = nvmtl_archive_refusal(NVMTL_SINCE(11.0, NSArray *, d.binaryArchives, nil), nvmtl_archive_key_compute(d.computeFunction));
         if (why) { if (r) *r = nil; return nvmtl_fail(err, why); }
@@ -2602,6 +2610,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         ((NVMTLComputePipelineState *)ps)->_reqTG = nvmtl_desc_size(d, @selector(requiredThreadsPerThreadgroup));
         ((NVMTLComputePipelineState *)ps)->_label = [d.label copy]; }
     if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(kfn) : nil;
+    if (r && *r) nvmtl_gl_tag_compute_reflection(*r, d.computeFunction);
     return ps;
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
@@ -2748,6 +2757,9 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
     if (err) *err = nil;
     if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
+    id<MTLFunction> bridged = nvmtl_gl_function(fn, err);
+    if (fn && !bridged) return nil;
+    fn = bridged;
     if (fn && ![(id)fn isKindOfClass:[NVMTLFunction class]])
         return nvmtl_fail(err, [NSString stringWithFormat:
             @"newComputePipelineState: REFUSED - this function is not ours: %s", object_getClassName(fn)]);

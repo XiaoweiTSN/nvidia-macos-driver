@@ -351,6 +351,12 @@ fn build_reflection(
         );
     }
     reflection.apply_descriptor_layout(options.descriptor_layout)?;
+    if reflection.kernel_stage_in_region.is_some() {
+        let base = reflection.kernel_dispatch.and_then(|d| d.push_constant_range()).ok_or("stage-in region requires a dispatch push-constant payload")?;
+        let offset = base.offset.checked_add(base.size).ok_or("stage-in region offset overflow")?;
+        offset.checked_add(24).ok_or("stage-in region extent overflow")?;
+        reflection.kernel_stage_in_region = Some(reflect::KernelDispatchPushConstantRange { offset, size: 24 });
+    }
     Ok(reflection)
 }
 

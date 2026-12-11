@@ -6039,7 +6039,7 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
     if (len) nvlog("indirect command setThreadgroupMemoryLength:%lu — dynamic threadgroup memory is not wired; IGNORED", (unsigned long)len);
 }
-- (void)setStageInRegion:(MTLRegion)r {}
+- (void)setStageInRegion:(MTLRegion)r { _stageInRegion = r; }
 - (void)setCullMode:(MTLCullMode)m { _cull = m; _hasCull = YES; }
 - (void)setFrontFacingWinding:(MTLWinding)w { _winding = w; _hasWinding = YES; }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)f { _fill = f; _hasFill = YES; }
@@ -6054,11 +6054,13 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
     _cull = o->_cull; _hasCull = o->_hasCull; _winding = o->_winding; _hasWinding = o->_hasWinding; _fill = o->_fill; _hasFill = o->_hasFill;
     _clip = o->_clip; _hasClip = o->_hasClip; _ds = o->_ds; _bias = o->_bias; _slope = o->_slope; _clamp = o->_clamp; _hasBias = o->_hasBias;
     _cps = o->_cps; _kbufs = [o->_kbufs mutableCopy]; _grid = o->_grid; _tg = o->_tg; _isCompute = o->_isCompute;
+    _stageInRegion = o->_stageInRegion;
 }
 - (void)reset {
     _ps = nil; [_vbufs removeAllObjects]; [_fbufs removeAllObjects]; _ibuf = nil; _armed = NO;
     _hasCull = _hasWinding = _hasFill = _hasClip = _hasBias = NO; _ds = nil;
     _cps = nil; [_kbufs removeAllObjects]; _isCompute = NO;
+    _stageInRegion = MTLRegionMake3D(0, 0, 0, 0, 0, 0);
 }
 @end
 
@@ -6574,6 +6576,47 @@ static int nvmtl_misaligned_copy_on(void) {
     return on;
 }
 @implementation NVMTLComputeCommandEncoder
+- (void)setStageInRegion:(MTLRegion)r {
+    _stageInRegion = r;
+    _stageInIndirect = nil;
+}
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    _stageInIndirect = (NVMTLBuffer *)buffer;
+    _stageInIndirectOffset = offset;
+    nvmtl_retain_resource(_cb, buffer);
+}
+- (BOOL)nvmtlApplyStageInRegion {
+    memset(_cb->_c.stage_in_region, 0, sizeof _cb->_c.stage_in_region);
+    NVMTLFunction *fn = _ps->_function;
+    // Ordinary kernels need no region record. Keep this optional ABI off their dispatch path.
+    if (!fn || (!fn->_kernelStageIn.length && ![fn->_air containsString:@"air.stage_in"])) return YES;
+    NVMTLBuffer *record = _stageInIndirect;
+    size_t offset = _stageInIndirectOffset;
+    if (record) {
+        if ((offset & 3) || offset > record->_b.size || record->_b.size - offset < 24) {
+            nvlog("compute stage-in: invalid indirect region buffer range - dispatch refused");
+            return NO;
+        }
+    } else {
+        MTLRegion r = _stageInRegion;
+        uint32_t words[6] = {(uint32_t)r.origin.x, (uint32_t)r.origin.y, (uint32_t)r.origin.z,
+                            (uint32_t)r.size.width, (uint32_t)r.size.height, (uint32_t)r.size.depth};
+        record = nvmtl_bytes_ring(_cb, sizeof words, &offset);
+        if (!record || !record->_b.map) {
+            nvlog("compute stage-in: region record allocation failed - dispatch refused");
+            return NO;
+        }
+        memcpy((uint8_t *)record->_b.map + offset, words, sizeof words);
+    }
+    [self useResource:record usage:MTLResourceUsageRead];
+    // Both direct and GPU-written regions use a GPU-readable record. Never read indirect data on
+    // the CPU: an earlier GPU command in this same command buffer may not have written it yet.
+    uint64_t address = nvmtl_vk_buffer_address(&record->_b);
+    if (!address) return NO;
+    address += offset;
+    memcpy(_cb->_c.stage_in_region, &address, sizeof address);
+    return YES;
+}
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said && st) { said = YES;
     nvlog("compute: attributeStride %lu dropped (dynamic strides not implemented) - buffer bound", (unsigned long)st); } }
@@ -6591,7 +6634,7 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
         [self setSamplerState:s ? s[k] : nil lodMinClamp:lo ? lo[k] : 0.0f lodMaxClamp:hi ? hi[k] : FLT_MAX atIndex:r.location + k]; }
 - (MTLDispatchType)dispatchType { return _e78Concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial; }
 - (NVMTLComputePipelineState *)nvmtlSamplerPipeline {
-    if (!_ps) return nil;
+    if (!_ps || ![self nvmtlApplyStageInRegion]) return nil;
     NVMTLComputePipelineState *selected = _ps;
     if ((_samplers.count || _tgLen.count) && _e78VarSel && _e78VarFor == _ps && nvmtl_enc78_on(NVMTL_E78_H5)) {
         selected = _e78VarSel; nvmtl_enc78_count(E78C_VARHIT, 1);
@@ -7005,15 +7048,20 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
     if (!b) { nvlog("compute executeCommandsInBuffer: nil"); return; }
+    MTLRegion savedRegion = _stageInRegion;
+    NVMTLBuffer *savedIndirect = _stageInIndirect;
+    NSUInteger savedOffset = _stageInIndirectOffset;
     NSUInteger n = 0;
     for (NSUInteger i = r.location; i < r.location + r.length && i < b->_cmds.count; i++) {
         NVMTLIndirectCommand *c = b->_cmds[i];
         if (!c->_armed || !c->_isCompute) continue;
         if (c->_cps) [self setComputePipelineState:c->_cps];
+        [self setStageInRegion:c->_stageInRegion];
         for (NSArray *e in c->_kbufs) [self setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:[e[2] unsignedLongValue]];
         [self dispatchThreadgroups:c->_grid threadsPerThreadgroup:c->_tg];
         n++;
     }
+    _stageInRegion = savedRegion; _stageInIndirect = savedIndirect; _stageInIndirectOffset = savedOffset;
     if (b->_recBuf && r.length <= UINT32_MAX && r.location <= UINT32_MAX) [self nvmtlGpuIcb:b loc:(uint32_t)r.location len:(uint32_t)r.length range:nil offset:0];
     nvlog("compute executeCommandsInBuffer: replayed %lu of %lu slot(s)", (unsigned long)n, (unsigned long)r.length);
 }
@@ -7030,16 +7078,21 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     }
     nvmtl_retain_resource(_cb, sc); nvmtl_retain_resource(_cb, rb);
     if (nvmtl_vk_cmd_icb_mask(&_cb->_c, &sc->_b, &rb->_b, ioff, slots, NVMTL_ICB_ZERO_DISPATCH)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: the range pass FAILED - nothing runs"); return; }
+    MTLRegion savedRegion = _stageInRegion;
+    NVMTLBuffer *savedIndirect = _stageInIndirect;
+    NSUInteger savedOffset = _stageInIndirectOffset;
     NSUInteger n = 0;
     for (uint32_t i = 0; i < slots; i++) {
         NVMTLIndirectCommand *c = b->_cmds[i];
         if (!c->_armed || !c->_isCompute) continue;
         if (c->_cps) [self setComputePipelineState:c->_cps];
+        [self setStageInRegion:c->_stageInRegion];
         for (NSArray *e in c->_kbufs) [self setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:[e[2] unsignedLongValue]];
         [self dispatchThreadgroupsWithIndirectBuffer:sc indirectBufferOffset:(NSUInteger)i * NVMTL_ICB_RECORD_BYTES threadsPerThreadgroup:c->_tg];
         n++;
     }
     nvlog("compute executeCommandsInBuffer:indirectBuffer: %lu armed slot(s) of %u recorded as range-masked indirect dispatches", (unsigned long)n, slots);
+    _stageInRegion = savedRegion; _stageInIndirect = savedIndirect; _stageInIndirectOffset = savedOffset;
     if (b->_recBuf) [self nvmtlGpuIcb:b loc:0 len:0 range:rb offset:ioff];
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss atIndex:(NSUInteger)i {
