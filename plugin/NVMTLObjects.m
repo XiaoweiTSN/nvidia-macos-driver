@@ -4446,8 +4446,8 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
         _begun = YES; [self nvmtlBeginVisibility]; _passFmt = p->_p.cfmt; _passDepth = p->_p.has_depth; _passSamples = p->_p.samples; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
         if (_resolve) { NVMTLTexture *rs = _resolve->_parent ? _resolve->_parent : _resolve; if (rs->_surf) nvmtl_surf_dirty(_cb, rs); }
         nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
-        if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
-        if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+        if (_vpCount) nvmtl_vk_cmd_set_viewports(&_cb->_c, _vp, _vpCount);
+        if (_scCount) nvmtl_vk_cmd_set_scissors(&_cb->_c, _sc, _scCount);
         [self nvmtlApplyDepthStencil];
     } else if (!nvmtl_vk_pipeline_compatible(&_passSig, &p->_p)) {
         static int said; if (said++ < 8) nvlog("G12 setRenderPipelineState: pipeline (fmt %u depth %d) does NOT match the pass in progress "
@@ -4781,18 +4781,26 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     else if (_target)
         nvlog("encoder: clear-only pass (%.2f %.2f %.2f %.2f)", _clear[0], _clear[1], _clear[2], _clear[3]);
 }
-- (void)setViewport:(MTLViewport)v {
-    nvtrace("VP %.4g %.4g %.4g %.4g z %.3g %.3g", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
-    _vp[0] = (float)v.originX; _vp[1] = (float)v.originY; _vp[2] = (float)v.width; _vp[3] = (float)v.height; _vp[4] = (float)v.znear; _vp[5] = (float)v.zfar; _hasVP = YES;
-    if (_begun) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+- (void)setViewport:(MTLViewport)v { [self setViewports:&v count:1]; }
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n {
+    if (!v || !n || n > NVMTL_MAX_VIEWPORTS) { nvlog("encoder: invalid viewport count %lu", (unsigned long)n); return; }
+    for (NSUInteger i = 0; i < n; i++) {
+        nvtrace("VP %.4g %.4g %.4g %.4g z %.3g %.3g", v[i].originX, v[i].originY, v[i].width, v[i].height, v[i].znear, v[i].zfar);
+        _vp[i] = (nvk_viewport){ (float)v[i].originX, (float)v[i].originY, (float)v[i].width,
+            (float)v[i].height, (float)v[i].znear, (float)v[i].zfar };
+    }
+    _vpCount = (uint32_t)n;
+    if (_begun) nvmtl_vk_cmd_set_viewports(&_cb->_c, _vp, _vpCount);
 }
-- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { if (v && n) [self setViewport:v[0]]; }
-- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (r && n) [self setScissorRect:r[0]]; }
-- (void)setScissorRect:(MTLScissorRect)r {
-    nvtrace("SC %lu %lu %lu %lu", (unsigned long)r.x, (unsigned long)r.y, (unsigned long)r.width, (unsigned long)r.height);
-    _sc[0] = (uint32_t)r.x; _sc[1] = (uint32_t)r.y; _sc[2] = (uint32_t)r.width; _sc[3] = (uint32_t)r.height; _hasSC = YES;
-    if (!_begun) return;
-    nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)r.x, (int32_t)r.y, (uint32_t)r.width, (uint32_t)r.height);
+- (void)setScissorRect:(MTLScissorRect)r { [self setScissorRects:&r count:1]; }
+- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n {
+    if (!r || !n || n > NVMTL_MAX_VIEWPORTS) { nvlog("encoder: invalid scissor count %lu", (unsigned long)n); return; }
+    for (NSUInteger i = 0; i < n; i++) {
+        nvtrace("SC %lu %lu %lu %lu", (unsigned long)r[i].x, (unsigned long)r[i].y, (unsigned long)r[i].width, (unsigned long)r[i].height);
+        _sc[i] = (nvk_scissor){ (int32_t)r[i].x, (int32_t)r[i].y, (uint32_t)r[i].width, (uint32_t)r[i].height };
+    }
+    _scCount = (uint32_t)n;
+    if (_begun) nvmtl_vk_cmd_set_scissors(&_cb->_c, _sc, _scCount);
 }
 - (void)setCullMode:(MTLCullMode)mode {
     _cull = (_cull & 4) | (mode == MTLCullModeFront ? 1 : mode == MTLCullModeBack ? 2 : 0);
@@ -5324,8 +5332,8 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     if (![self nvmtlBeginPassLoad:NVMTL_LOAD_ALL]) {
         _begun = NO; nvlog("mesh: render pass could not RESUME after the mesh stage - the rest of this encoder is not drawn"); return NO; }
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
-    if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
-    if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+    if (_vpCount) nvmtl_vk_cmd_set_viewports(&_cb->_c, _vp, _vpCount);
+    if (_scCount) nvmtl_vk_cmd_set_scissors(&_cb->_c, _sc, _scCount);
     [self nvmtlApplyDepthStencil];
     return YES;
 }
@@ -5386,8 +5394,8 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     if (![self nvmtlBeginPassLoad:NVMTL_LOAD_ALL]) {
         _begun = NO; nvlog("mesh: render pass could not RESUME after the mesh stage - the rest of this encoder is not drawn"); return; }
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
-    if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
-    if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+    if (_vpCount) nvmtl_vk_cmd_set_viewports(&_cb->_c, _vp, _vpCount);
+    if (_scCount) nvmtl_vk_cmd_set_scissors(&_cb->_c, _sc, _scCount);
     [self nvmtlApplyDepthStencil];
     MTLPrimitiveType pt = mi->_lay[2] == 3 ? MTLPrimitiveTypeTriangle : mi->_lay[2] == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypePoint;
     static int told; if (told++ < 4) nvlog("mesh: \"%s\" %llu threadgroup(s) x %ux%ux%u -> %llu B scratch, %llu vertices", mi->_name.UTF8String,
