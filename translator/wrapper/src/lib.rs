@@ -218,13 +218,24 @@ fn translate_with_pointer_retry(
 ) -> Result<Vec<u8>, String> {
     match translate(ll) {
         Ok(v) => Ok(v),
-        // A future loop-edge pointer load can refer to the same immutable local
-        // object field as an earlier load. Before scalar replacement its source
-        // is not yet emitted, so pointer-phi construction cannot recover that
-        // identity. Inline the helpers and forward only fields whose sole store
-        // dominates the reads and whose complete address-use graph is known.
+        // An entry point can store resource pointers in local object fields that a helper later
+        // reads after per-function provenance is cleared. Invoke conservative whole-module field
+        // forwarding only for these recognized hard failures, leaving successful first translations
+        // unchanged.
         Err(e) if e.contains("pointer merge storage mismatch")
-            || (e.contains("pointer phi") && e.contains("differing structural sources")) =>
+            || (e.contains("pointer phi") && e.contains("differing structural sources"))
+            // A recovered record pointer must index an array inside the buffer block. Offsetting
+            // the block itself is type-valid SPIR-V but undefined for nonzero object indices.
+            || e.contains("owned pointer arithmetic on a buffer block requires a zero element")
+            // A helper's aggregate copy can also reach LLVM padding fields absent from AIR's
+            // reflected struct. Forwarding the original typed pointer retains that full layout.
+            || (e.contains("owned InBoundsAccessChain violates its access-chain contract")
+                && e.contains("selects member") && e.contains("TypeStruct"))
+            || (e.contains("owned Load violates its pointer-pointee and value-type contract")
+                && e.contains("TypePointer Function")
+                && e.contains("TypeInt 64")
+                && e.contains("but the result type is")
+                && e.contains("TypePointer UniformConstant")) =>
         {
             let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(ll) else { return Err(e) };
             dump_retry_ll(&inlined);
@@ -1437,5 +1448,122 @@ mod ffi_guard_tests {
             assert!(rc == 0 || rc == -1, "translate returned {rc}");
             if rc == 0 { nvmtl_translate_free(out, len); }
         }
+    }
+}
+
+#[cfg(test)]
+mod object_record_array_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    const VERTEX_POINTER_TABLE: &str =
+        include_str!("../tests/fixtures/blender_vertex_pointer_table.ll");
+    const OBJECT_MATRIX_ARRAY: &str =
+        include_str!("../tests/fixtures/blender_object_matrix_array.ll");
+    const NESTED_UNIFORM_PADDING: &str =
+        include_str!("../tests/fixtures/blender_nested_uniform_padding.ll");
+
+    fn validate(spv: &[u8], message: &str) {
+        let words = spv
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, None)
+            .unwrap_or_else(|error| panic!("{message}: {error}"));
+    }
+
+    #[test]
+    fn a_helper_can_read_a_local_vertex_buffer_pointer_table_after_specialization() {
+        let value = 7u32.to_le_bytes().to_vec();
+        let specialized = metal2vulkan::specialize_air_function_constants(
+            VERTEX_POINTER_TABLE,
+            &[(0, value.clone())],
+        )
+        .expect("specialize the buffer-base function constant");
+        let original_error = translate_one_as_written(&specialized, Stage::Vertex)
+            .expect_err("the as-written module must exercise the cross-function pointer-table refusal");
+        assert!(
+            original_error.contains(
+                "owned Load violates its pointer-pointee and value-type contract"
+            ) && original_error.contains("TypePointer Function")
+                && original_error.contains("TypeInt 64")
+                && original_error.contains("TypePointer UniformConstant"),
+            "unexpected direct translation error: {original_error}"
+        );
+
+        let ll = std::ffi::CString::new(VERTEX_POINTER_TABLE).unwrap();
+        let stage = std::ffi::CString::new("vertex").unwrap();
+        let indices = [0u32];
+        let sizes = [value.len() as u32];
+        let payloads = [value.as_ptr()];
+        let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
+        let mut error = [0i8; 2048];
+        let result = nvmtl_translate_fc(
+            ll.as_ptr(),
+            stage.as_ptr(),
+            indices.as_ptr(),
+            sizes.as_ptr(),
+            payloads.as_ptr(),
+            1,
+            &mut out,
+            &mut len,
+            error.as_mut_ptr(),
+            error.len(),
+        );
+        assert_eq!(
+            result,
+            0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        let spv = unsafe { std::slice::from_raw_parts(out, len) };
+        validate(spv, "the retried vertex module must validate");
+        nvmtl_translate_free(out, len);
+    }
+
+    #[test]
+    fn a_helper_indexes_object_records_inside_a_buffer_instead_of_offsetting_its_block() {
+        let direct = translate_one_as_written(OBJECT_MATRIX_ARRAY, Stage::Vertex)
+            .expect("late record accesses must construct a runtime array without inlining helpers");
+        let spv = translate_one(OBJECT_MATRIX_ARRAY, Stage::Vertex)
+            .expect("the wrapper must retain the repaired record layout");
+        assert_eq!(spv, direct);
+        validate(&spv, "the object matrix array must validate");
+        use rspirv::binary::Disassemble;
+        let module = rspirv::dr::load_bytes(&spv).unwrap();
+        let asm = module.disassemble();
+        assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
+        assert!(asm.contains("ArrayStride 128"), "{asm}");
+        assert!(!asm.contains("OpPtrAccessChain"), "{asm}");
+    }
+
+    #[test]
+    fn object_info_index_survives_opaque_pointer_recovery() {
+        let source = include_str!("../tests/fixtures/object_info_index.ll");
+        let spv = translate_one(source, Stage::Vertex).unwrap();
+        validate(&spv, "dynamic ObjectInfos access must validate");
+        use rspirv::binary::Disassemble;
+        let asm = rspirv::dr::load_bytes(&spv).unwrap().disassemble();
+        assert!(asm.contains("ArrayStride 64"), "{asm}");
+        assert!(asm.lines().any(|l| l.contains("OpMemberDecorate") && l.ends_with("2 Offset 48")), "{asm}");
+        let index = asm.lines().find(|l| l.contains("OpUConvert")).unwrap().split_whitespace().next().unwrap();
+        let buffer_ptrs: Vec<_> = asm.lines().filter(|l| l.contains("OpTypePointer StorageBuffer")).map(|l| l.split_whitespace().next().unwrap()).collect();
+        assert!(asm.lines().any(|l| l.contains("OpInBoundsAccessChain") && l.split_whitespace().nth(3).is_some_and(|ty| buffer_ptrs.contains(&ty)) && l.contains(index)), "{asm}");
+    }
+
+    #[test]
+    fn a_helper_can_copy_nested_uniform_padding_missing_from_reflection() {
+        let error = translate_one_as_written(NESTED_UNIFORM_PADDING, Stage::Fragment)
+            .expect_err("the reflected nested struct omits the LLVM padding member");
+        assert!(error.contains("owned InBoundsAccessChain violates its access-chain contract")
+            && error.contains("selects member 2") && error.contains("TypeStruct"), "{error}");
+        let spv = translate_one(NESTED_UNIFORM_PADDING, Stage::Fragment)
+            .expect("forwarding must preserve the LLVM struct including its padding");
+        validate(&spv, "the nested uniform copy must validate");
+        use rspirv::binary::Disassemble;
+        let asm = rspirv::dr::load_bytes(&spv).unwrap().disassemble();
+        assert!(asm.lines().any(|line| line.contains("OpMemberDecorate") && line.ends_with("1 Offset 16")), "{asm}");
+        assert!(asm.lines().any(|line| line.contains("OpMemberDecorate") && line.ends_with("2 Offset 12")), "{asm}");
     }
 }

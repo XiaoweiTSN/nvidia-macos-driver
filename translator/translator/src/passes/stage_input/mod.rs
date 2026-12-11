@@ -1229,8 +1229,7 @@ pub(super) fn build_stage_input(
                                 typed_aliases: vec![],
                             },
                         )
-                    } else if !pointee_is_scalar
-                        && buffer_has_multi_index_access_chains(
+                    } else if buffer_has_multi_index_access_chains(
                             &ctx.module.functions[entry_idx],
                             *pid,
                         )
@@ -1241,6 +1240,8 @@ pub(super) fn build_stage_input(
                             st,
                         )
                     {
+                        // Opaque pointer recovery can leave a scalar pointee even when
+                        // reflection and access paths prove an array of records.
                         let rta = ctx.ty_runtime_array(st);
                         let block = ctx.module.fresh_id();
                         ctx.new_globals.push(type_inst(
