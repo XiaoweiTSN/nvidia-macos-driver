@@ -2706,3 +2706,32 @@ define TYPE @fragment_byte(TYPE %payload) {
         }
     }
 }
+
+#[test]
+fn native_kernel_stage_region_loads_gpu_record_without_changing_dispatch_contract() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @region(<3 x i32> %origin, <3 x i32> %extent, ptr addrspace(1) %out) {
+  store <3 x i32> %origin, ptr addrspace(1) %out, align 16
+  %next = getelementptr <3 x i32>, ptr addrspace(1) %out, i64 1
+  store <3 x i32> %extent, ptr addrspace(1) %next, align 16
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @region, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.stage_in_grid_origin", !"air.arg_type_name", !"uint3", !"air.arg_name", !"origin"}
+!4 = !{i32 1, !"air.stage_in_grid_size", !"air.arg_type_name", !"uint3", !"air.arg_name", !"extent"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint3", !"air.arg_name", !"out"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_stage_region_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate region-only kernel");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("PhysicalStorageBuffer64"), "{asm}");
+    assert!(asm.contains("OpConvertUToPtr"), "{asm}");
+    assert!(asm.contains("Aligned 4"), "{asm}");
+    assert_eq!(crate::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_SIZE, 48);
+    tools::spirv_val_bytes(&spv, &tmp).expect("GPU region pointer loads must validate");
+}

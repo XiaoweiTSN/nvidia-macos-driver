@@ -69,6 +69,8 @@ pub enum StageInStep {
     /// Element `thread_position_in_grid.x / rate` (or `.y`).
     GridX,
     GridY,
+    GridXIndexed,
+    GridYIndexed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,7 @@ pub const STAGE_IN_MAX_LAYOUTS: usize = 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct KernelStageIn {
+    pub index_buffer: Option<(u32, u32)>,
     pub attributes: [Option<StageInAttribute>; STAGE_IN_MAX_ATTRIBUTES],
     pub layouts: [Option<StageInLayout>; STAGE_IN_MAX_LAYOUTS],
 }
