@@ -239,7 +239,12 @@ fn translate_with_pointer_retry(
         // A sampler in an argument buffer that also holds buffer pointers ("is not a sampler"), or in an array of samplers
         // there ("exact sampler state was not recovered"), fails the same way with no helper to inline: it gets the retry
         // on its text as written, its argument-buffer samplers read from the sampler heap.
-        Err(e) if e.contains("sampler operand is a pointer") || e.contains("pointer placeholder")
+        // A local resource phi with null/undef or loop-carried arms must also
+        // forward its object fields before emission, rather than reading zeros.
+        // Start with ordinary samplers; use the existing sampler-heap retry only
+        // if the inlined module still requires it.
+        Err(e) if e.contains("local resource pointer phi requires field forwarding")
+            || e.contains("sampler operand is a pointer") || e.contains("pointer placeholder")
             || e.contains("missing pointer storage") || e.contains("sampler operand is not a sampler")
             || e.contains("runtime sampler specialization cannot recover an exact state after pointer selection")
             // ANGLE's user main left as a call takes the uniform-buffer pointer as an argument, which the emitter types
@@ -256,7 +261,8 @@ fn translate_with_pointer_retry(
                       else { "with argument-buffer samplers from the sampler heap" };
             // The call-crossing failures hold no argument-buffer sampler; in the sampler-heap mode their inlined
             // uniform-buffer read came out as a null constant (#419), so the ordinary translation goes first for them.
-            let call_crossing = e.contains("owned OpFunctionCall argument type disagrees")
+            let call_crossing = e.contains("local resource pointer phi requires field forwarding")
+                || e.contains("owned OpFunctionCall argument type disagrees")
                 || e.contains("owned IAdd operands do not match") || e.contains("references undefined id");
             if call_crossing {
                 if let Some(text) = inlined.as_deref() {
@@ -1436,6 +1442,58 @@ mod ffi_guard_tests {
             let rc = nvmtl_translate(ll.as_ptr(), stage.as_ptr(), &mut out, &mut len, err.as_mut_ptr(), err.len());
             assert!(rc == 0 || rc == -1, "translate returned {rc}");
             if rc == 0 { nvmtl_translate_free(out, len); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_resource_phi_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    fn validate(spv: &[u8], message: &str) {
+        let words = spv
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, None)
+            .unwrap_or_else(|error| panic!("{message}: {error}"));
+    }
+
+    #[test]
+    fn a_nullable_local_resource_phi_preserves_its_field_instead_of_reading_zero() {
+        for source in [
+            include_str!("../tests/fixtures/local_resource_phi.ll"),
+            include_str!("../tests/fixtures/loop_resource_phi.ll"),
+        ] {
+            if source.contains("%active =") {
+                for direct in [
+                    translate_one_as_written(source, Stage::Kernel),
+                    metal2vulkan::with_argument_buffer_samplers(|| {
+                        translate_one_as_written(source, Stage::Kernel)
+                    }),
+                ] {
+                    assert!(direct.unwrap_err().contains("local resource pointer phi requires field forwarding"));
+                }
+            }
+            let spv = translate_one(source, Stage::Kernel).expect("forward the immutable resource field");
+            validate(&spv, "the recovered resource read must validate");
+            use rspirv::dr::Operand;
+            use rspirv::spirv::{Op, StorageClass};
+            let module = rspirv::dr::load_bytes(&spv).unwrap();
+            let definitions: std::collections::HashMap<_, _> = module.types_global_values.iter()
+                .chain(module.functions.iter().flat_map(|f| f.blocks.iter())
+                    .flat_map(|b| b.instructions.iter()))
+                .filter_map(|i| Some((i.result_id?, i))).collect();
+            let buffer_reads = definitions.values().filter(|i| {
+                if i.class.opcode != Op::Load { return false; }
+                let Some(Operand::IdRef(ptr)) = i.operands.first() else { return false; };
+                let Some(ty) = definitions.get(ptr).and_then(|p| p.result_type)
+                    .and_then(|t| definitions.get(&t)) else { return false; };
+                matches!(ty.operands.first(), Some(Operand::StorageClass(StorageClass::StorageBuffer)))
+            }).count();
+            assert!(buffer_reads > 0, "the input buffer must actually be read");
         }
     }
 }
