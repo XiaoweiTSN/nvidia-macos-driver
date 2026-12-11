@@ -1194,6 +1194,9 @@ pub(super) fn build_stage_input(
                             layout_defs.entry(id).or_insert_with(|| g.clone());
                         }
                     }
+                    let flat_elem = flat_elem.filter(|element| !buffer_accesses_prove_struct_layout(
+                        ctx, &ctx.module.functions[entry_idx], *pid, *element, st, &layout_defs,
+                    ));
                     if let Some(elem) = flat_elem {
                         let already_has_wrapper_member0 = access_chains_include_wrapper_member0(
                             &defs,

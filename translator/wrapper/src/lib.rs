@@ -1439,3 +1439,33 @@ mod ffi_guard_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod buffer_struct_layout_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    const UNIFORM_COLOR_FIELD: &str =
+        include_str!("../tests/fixtures/blender_uniform_color_field.ll");
+
+    fn validate(spv: &[u8], message: &str) {
+        let words = spv
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, None)
+            .unwrap_or_else(|error| panic!("{message}: {error}"));
+    }
+
+    #[test]
+    fn a_helper_can_read_a_float4_uniform_after_the_buffer_pointer_is_stored() {
+        let direct = translate_one_as_written(UNIFORM_COLOR_FIELD, Stage::Fragment)
+            .expect("buffer layout inference must preserve the uniform's struct member offsets");
+        validate(&direct, "the uniform module must validate directly");
+
+        let spv = translate_one(UNIFORM_COLOR_FIELD, Stage::Fragment)
+            .expect("translate the uniform module through the wrapper");
+        validate(&spv, "the fragment module must validate");
+    }
+}
